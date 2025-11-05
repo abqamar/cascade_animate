@@ -65,7 +65,7 @@ class _HomeScreenState extends State<HomeScreen> {
         ],
       ),
       body: AbsorbPointer(
-        absorbing: _busy,
+        absorbing: controller.isAnimating,
         child: Padding(
           padding: const EdgeInsets.all(16),
           child: Sequencer(

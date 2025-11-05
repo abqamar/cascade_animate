@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 
-/// Built-in animation presets users can pick from.
 enum AnimationPreset {
   fade,
   slideUp,
@@ -14,21 +14,16 @@ enum AnimationPreset {
   fadeSlideUp,
 }
 
-/// Controller to replay/forward/reverse the whole sequence, awaitable.
 class SequenceController {
   _SequencerState? _state;
 
-  Future<void> replay() => _state?._replayAndWait() ?? Future.value();
-  Future<void> forward() => _state?._forwardAndWait() ?? Future.value();
-  Future<void> reverse() => _state?._reverseAndWait() ?? Future.value();
+  Future<void> replay()  => _state?._replayAndWait()   ?? Future.value();
+  Future<void> forward() => _state?._forwardAndWait()  ?? Future.value();
+  Future<void> reverse() => _state?._reverseAndWait()  ?? Future.value();
 
   bool get isAnimating => _state?._isAnimating ?? false;
 }
 
-/// Core widget: animates [children] one after another using [preset].
-///
-/// By default Sequencer lays out children in a Column with [crossAxisAlignment]
-/// etc. If you need Row convenience, use [SequencedRow].
 class Sequencer extends StatefulWidget {
   const Sequencer({
     super.key,
@@ -47,40 +42,18 @@ class Sequencer extends StatefulWidget {
     this.respectReducedMotion = true,
   });
 
-  /// Items to animate in sequence.
   final List<Widget> children;
-
-  /// Preset animation to apply to each child.
   final AnimationPreset preset;
-
-  /// Total duration *per child*.
   final Duration duration;
-
-  /// Gap between each child’s start time.
   final Duration stagger;
-
-  /// Delay before the first child starts.
   final Duration initialDelay;
-
-  /// Curve used for each child animation.
   final Curve curve;
-
-  /// Optional external controller to replay/reverse/forward.
   final SequenceController? controller;
-
-  /// If false, the sequence plays only once; if true, it plays on each rebuild.
   final bool alwaysAnimateOnBuild;
-
-  /// Optional wrapper for child (e.g., padding/semantics).
   final Widget Function(BuildContext, Widget, int) wrapEachWith;
-
-  /// Column layout controls:
   final CrossAxisAlignment crossAxisAlignment;
   final MainAxisAlignment mainAxisAlignment;
   final MainAxisSize mainAxisSize;
-
-  /// If true, skips long animations when platform asks for reduced motion
-  /// (keeps quick fade for accessibility).
   final bool respectReducedMotion;
 
   static Widget _defaultWrapper(BuildContext _, Widget child, int __) => child;
@@ -89,36 +62,50 @@ class Sequencer extends StatefulWidget {
   State<Sequencer> createState() => _SequencerState();
 }
 
-class _SequencerState extends State<Sequencer>
-    with SingleTickerProviderStateMixin {
+class _SequencerState extends State<Sequencer> with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final AnimationController _ac;
   late Duration _totalSpan;
   bool _isAnimating = false;
 
-  bool get _reducedMotion {
+  bool get _reducedMotionFromPlatform {
     if (!widget.respectReducedMotion) return false;
-    final mq = MediaQuery.maybeOf(context);
-    return (mq?.disableAnimations ?? false) ||
-        (mq?.accessibleNavigation ?? false);
+    final features = SchedulerBinding.instance.platformDispatcher.accessibilityFeatures;
+    return features.reduceMotion || features.accessibleNavigation;
   }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+
     final lastStart = widget.stagger * (widget.children.length - 1);
     _totalSpan = widget.initialDelay + lastStart + widget.duration;
 
+    final initialDuration = _reducedMotionFromPlatform
+        ? const Duration(milliseconds: 250)
+        : _totalSpan;
+
     _ac = AnimationController(
       vsync: this,
-      duration: _reducedMotion ? const Duration(milliseconds: 250) : _totalSpan,
+      duration: initialDuration,
     );
 
     widget.controller?._state = this;
 
-    // Play immediately on mount
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _ac.forward(from: 0);
     });
+  }
+
+  @override
+  void didChangeAccessibilityFeatures() {
+    final target = _reducedMotionFromPlatform
+        ? const Duration(milliseconds: 250)
+        : _totalSpan;
+    if (_ac.duration != target) {
+      _ac.duration = target;
+    }
+    super.didChangeAccessibilityFeatures();
   }
 
   @override
@@ -127,7 +114,7 @@ class _SequencerState extends State<Sequencer>
     final lastStart = widget.stagger * (widget.children.length - 1);
     _totalSpan = widget.initialDelay + lastStart + widget.duration;
 
-    final target = _reducedMotion
+    final target = _reducedMotionFromPlatform
         ? const Duration(milliseconds: 250)
         : _totalSpan;
     if (_ac.duration != target) {
@@ -144,7 +131,7 @@ class _SequencerState extends State<Sequencer>
   }
 
   Future<void> _forwardAndWait() => _driveAndWait(() => _ac.forward());
-  Future<void> _replayAndWait() => _driveAndWait(() => _ac.forward(from: 0));
+  Future<void> _replayAndWait()  => _driveAndWait(() => _ac.forward(from: 0));
   Future<void> _reverseAndWait() => _driveAndWait(() => _ac.reverse(from: 1));
 
   Future<void> _driveAndWait(void Function() start) async {
@@ -153,8 +140,7 @@ class _SequencerState extends State<Sequencer>
     final completer = Completer<void>();
     late AnimationStatusListener sub;
     sub = (status) {
-      if (status == AnimationStatus.completed ||
-          status == AnimationStatus.dismissed) {
+      if (status == AnimationStatus.completed || status == AnimationStatus.dismissed) {
         _ac.removeStatusListener(sub);
         if (!completer.isCompleted) completer.complete();
       }
@@ -167,6 +153,7 @@ class _SequencerState extends State<Sequencer>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _ac.dispose();
     super.dispose();
   }
@@ -183,22 +170,14 @@ class _SequencerState extends State<Sequencer>
       final anim = CurvedAnimation(
         parent: _ac,
         curve: Interval(
-          (start.inMilliseconds / (_ac.duration?.inMilliseconds ?? 1)).clamp(
-            0.0,
-            1.0,
-          ),
-          (end.inMilliseconds / (_ac.duration?.inMilliseconds ?? 1)).clamp(
-            0.0,
-            1.0,
-          ),
+          (start.inMilliseconds / (_ac.duration?.inMilliseconds ?? 1)).clamp(0.0, 1.0),
+          (end.inMilliseconds / (_ac.duration?.inMilliseconds ?? 1)).clamp(0.0, 1.0),
           curve: widget.curve,
         ),
       );
 
       final wrapped = widget.wrapEachWith(context, widget.children[i], i);
-      children.add(
-        _buildAnimatedChild(child: wrapped, anim: anim, preset: widget.preset),
-      );
+      children.add(_buildAnimatedChild(child: wrapped, anim: anim, preset: widget.preset));
     }
 
     return Column(
@@ -220,7 +199,6 @@ class _SequencerState extends State<Sequencer>
           animation: anim,
           builder: (_, __) => Opacity(opacity: anim.value, child: child),
         );
-
       case AnimationPreset.slideUp:
         return AnimatedBuilder(
           animation: anim,
@@ -229,7 +207,6 @@ class _SequencerState extends State<Sequencer>
             child: Opacity(opacity: anim.value, child: child),
           ),
         );
-
       case AnimationPreset.slideDown:
         return AnimatedBuilder(
           animation: anim,
@@ -238,7 +215,6 @@ class _SequencerState extends State<Sequencer>
             child: Opacity(opacity: anim.value, child: child),
           ),
         );
-
       case AnimationPreset.slideLeft:
         return AnimatedBuilder(
           animation: anim,
@@ -247,7 +223,6 @@ class _SequencerState extends State<Sequencer>
             child: Opacity(opacity: anim.value, child: child),
           ),
         );
-
       case AnimationPreset.slideRight:
         return AnimatedBuilder(
           animation: anim,
@@ -256,7 +231,6 @@ class _SequencerState extends State<Sequencer>
             child: Opacity(opacity: anim.value, child: child),
           ),
         );
-
       case AnimationPreset.scaleIn:
         return AnimatedBuilder(
           animation: anim,
@@ -265,16 +239,14 @@ class _SequencerState extends State<Sequencer>
             child: Opacity(opacity: anim.value, child: child),
           ),
         );
-
       case AnimationPreset.rotateIn:
         return AnimatedBuilder(
           animation: anim,
           builder: (_, __) => Transform.rotate(
-            angle: (1 - anim.value) * 0.15, // ~8.6 degrees
+            angle: (1 - anim.value) * 0.15,
             child: Opacity(opacity: anim.value, child: child),
           ),
         );
-
       case AnimationPreset.fadeScale:
         return AnimatedBuilder(
           animation: anim,
@@ -283,7 +255,6 @@ class _SequencerState extends State<Sequencer>
             child: Opacity(opacity: anim.value, child: child),
           ),
         );
-
       case AnimationPreset.fadeSlideUp:
         return AnimatedBuilder(
           animation: anim,
@@ -296,7 +267,6 @@ class _SequencerState extends State<Sequencer>
   }
 }
 
-/// Convenience: lays out children in a Row but animates with the same sequence.
 class SequencedRow extends StatelessWidget {
   const SequencedRow({
     super.key,
@@ -357,46 +327,45 @@ class SequencedRow extends StatelessWidget {
   }
 }
 
-/// Navigation helper: reverse the sequence before pushing a route.
-/// Also provides a named-route variant and a replace variant.
 class SequencerNavigator {
-  /// Reverse the sequence, then push [route].
   static Future<T?> reverseThenPush<T>(
-    BuildContext context, {
-    required SequenceController controller,
-    required Route<T> route,
-    bool absorbDuringExit = true,
-  }) async {
-    if (absorbDuringExit) {
-      // Optionally, callers can block UI with their own AbsorbPointer.
-    }
+      BuildContext context, {
+        required SequenceController controller,
+        required Route<T> route,
+      }) async {
     await controller.reverse();
+    await WidgetsBinding.instance.endOfFrame;
+    await WidgetsBinding.instance.endOfFrame;
     if (!context.mounted) return null;
+    await Future.microtask(() {});
     return Navigator.of(context).push(route);
   }
 
-  /// Reverse then pushNamed.
   static Future<T?> reverseThenPushNamed<T extends Object?>(
-    BuildContext context, {
-    required SequenceController controller,
-    required String routeName,
-    Object? arguments,
-  }) async {
+      BuildContext context, {
+        required SequenceController controller,
+        required String routeName,
+        Object? arguments,
+      }) async {
     await controller.reverse();
+    await WidgetsBinding.instance.endOfFrame;
+    await WidgetsBinding.instance.endOfFrame;
     if (!context.mounted) return null;
+    await Future.microtask(() {});
     return Navigator.of(context).pushNamed<T>(routeName, arguments: arguments);
   }
 
-  /// Reverse then pushReplacement.
-  static Future<T?>
-  reverseThenPushReplacement<T extends Object?, TO extends Object?>(
-    BuildContext context, {
-    required SequenceController controller,
-    required Route<T> route,
-    TO? result,
-  }) async {
+  static Future<T?> reverseThenPushReplacement<T extends Object?, TO extends Object?>(
+      BuildContext context, {
+        required SequenceController controller,
+        required Route<T> route,
+        TO? result,
+      }) async {
     await controller.reverse();
+    await WidgetsBinding.instance.endOfFrame;
+    await WidgetsBinding.instance.endOfFrame;
     if (!context.mounted) return null;
+    await Future.microtask(() {});
     return Navigator.of(context).pushReplacement<T, TO>(route, result: result);
   }
 }
